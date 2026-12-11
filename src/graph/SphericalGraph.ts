@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import brainContours from "../data/brain-contours.json";
 import { CSS2DObject, CSS2DRenderer } from "three/addons/renderers/CSS2DRenderer.js";
 import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
@@ -16,7 +17,7 @@ import { performanceProfileFor, sampleEvenly, type PerformanceProfile, type Perf
 import { formatClusterNotePath, translate, type Locale } from "../i18n";
 import type { GraphData, GraphNode } from "../types";
 
-type SelectHandler = (node: GraphNode | null) => void;
+type SelectHandler = (node: GraphNode | null, x?: number, y?: number) => void;
 type HoverHandler = (node: GraphNode | null, x: number, y: number) => void;
 export type SphereStyle = "calm" | "radiant";
 export type LabelMode = "none" | "important" | "all";
@@ -59,6 +60,19 @@ const CALM_NOTE_COLORS = [0xa6c9ff, 0x7796ef, 0xa79de9, 0xd3a0be, 0x7db8c2, 0xbd
 const RADIANT_PRIMARY_COLOR = 0xff91dc;
 const CALM_PRIMARY_COLOR = 0xe2a0c5;
 const NODE_HIGHLIGHT_COLOR = new THREE.Color(0xf0f4fb);
+const BRAIN_LOBES = [
+  // Frontal, parietal, temporal, and occipital cortical lobes, mirrored across the midline.
+  ...[-1, 1].flatMap((side) => [
+    { direction: new THREE.Vector3(side * 0.34, 0.24, 0.9).normalize(), width: 0.34, strength: 0.095 },
+    { direction: new THREE.Vector3(side * 0.38, 0.78, 0.38).normalize(), width: 0.29, strength: 0.075 },
+    { direction: new THREE.Vector3(side * 0.91, -0.18, 0.25).normalize(), width: 0.25, strength: 0.12 },
+    { direction: new THREE.Vector3(side * 0.34, 0.28, -0.88).normalize(), width: 0.32, strength: 0.085 },
+  ]),
+  // Paired cerebellar hemispheres and the tapered brainstem beneath them.
+  { direction: new THREE.Vector3(-0.18, -0.72, -0.67).normalize(), width: 0.22, strength: 0.13 },
+  { direction: new THREE.Vector3(0.18, -0.72, -0.67).normalize(), width: 0.22, strength: 0.13 },
+  { direction: new THREE.Vector3(0, -0.96, -0.16).normalize(), width: 0.12, strength: 0.2 },
+];
 
 type TerrainProfile = { displacement: number; ridge: number };
 
@@ -78,17 +92,14 @@ type StyledLineMaterial = {
   radiantColor: THREE.Color;
 };
 
-type TerrainCrater = {
-  center: THREE.Vector3;
-  tangentA: THREE.Vector3;
-  tangentB: THREE.Vector3;
-  angularRadius: number;
-  rimWidth: number;
-  rimHeight: number;
-  basinDepth: number;
-  peakHeight: number;
-  phase: number;
-  harmonics: number;
+type NeuralFiberPath = { points: THREE.Vector3[] };
+type RoutedPulses = {
+  points: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>;
+  routes: THREE.Curve<THREE.Vector3>[];
+  phases: Float32Array;
+  speeds: Float32Array;
+  color: THREE.Color;
+  pingPong: boolean;
 };
 
 function fract(value: number) {
@@ -136,99 +147,30 @@ function fractalNoise(direction: THREE.Vector3, scale: number) {
   return result / normalizer;
 }
 
-function createTerrainCraters() {
-  let state = 0x83d2e5a1;
-  const random = () => {
-    state = Math.imul(state ^ (state >>> 15), 1 | state);
-    state ^= state + Math.imul(state ^ (state >>> 7), 61 | state);
-    return ((state ^ (state >>> 14)) >>> 0) / 4294967296;
-  };
-  const craters: TerrainCrater[] = [];
-  const count = 19;
-  for (let index = 0; index < count; index += 1) {
-    const z = index < 7 ? 0.22 + random() * 0.76 : random() * 2 - 1;
-    const angle = random() * Math.PI * 2;
-    const ring = Math.sqrt(Math.max(0, 1 - z * z));
-    const center = new THREE.Vector3(Math.cos(angle) * ring, Math.sin(angle) * ring, z).normalize();
-    const tangentA = new THREE.Vector3()
-      .crossVectors(center, Math.abs(center.y) > 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0))
-      .normalize();
-    const tangentB = new THREE.Vector3().crossVectors(center, tangentA).normalize();
-    const sizeBand = index < 2 ? 0.46 : index < 7 ? 0.25 : 0.11;
-    const sizeSpread = index < 2 ? 0.12 : index < 7 ? 0.18 : 0.16;
-    const angularRadius = sizeBand + random() * sizeSpread;
-    const basinDepth = 0.045 + angularRadius * (0.17 + random() * 0.14);
-    craters.push({
-      center,
-      tangentA,
-      tangentB,
-      angularRadius,
-      rimWidth: 0.11 + random() * 0.1,
-      rimHeight: 0.045 + angularRadius * (0.17 + random() * 0.12),
-      basinDepth,
-      peakHeight: random() > 0.68 ? basinDepth * (0.28 + random() * 0.5) : 0,
-      phase: random() * Math.PI * 2,
-      harmonics: 3 + Math.floor(random() * 5),
-    });
-  }
-  return craters;
-}
-
-const TERRAIN_CRATERS = createTerrainCraters();
-
 function terrainProfile(direction: THREE.Vector3): TerrainProfile {
-  const continental = fractalNoise(direction, 1.45);
-  const erosion = fractalNoise(direction, 4.8);
-  const granular = fractalNoise(direction, 11.5);
-  let displacement = continental * 0.14 + erosion * 0.057 + granular * 0.022;
-  let ridge = Math.max(0, Math.abs(erosion) * 0.18 + Math.abs(granular) * 0.1);
-
-  for (const crater of TERRAIN_CRATERS) {
-    const dot = THREE.MathUtils.clamp(direction.dot(crater.center), -1, 1);
-    if (dot < Math.cos(crater.angularRadius * 1.42)) continue;
-    const angularDistance = Math.acos(dot);
-    const localAngle = Math.atan2(direction.dot(crater.tangentB), direction.dot(crater.tangentA));
-    const contourNoise = fractalNoise(direction, 8.2);
-    const radiusWarp = 1
-      + Math.sin(localAngle * crater.harmonics + crater.phase) * 0.09
-      + Math.sin(localAngle * (crater.harmonics + 3) - crater.phase * 0.7) * 0.045
-      + contourNoise * 0.055;
-    const normalized = angularDistance / (crater.angularRadius * radiusWarp);
-    const rimDistance = (normalized - 1) / crater.rimWidth;
-    const rawRim = Math.exp(-rimDistance * rimDistance);
-    const brokenEdge = Math.sin(localAngle * (crater.harmonics - 1) - crater.phase * 1.4)
-      + Math.sin(localAngle * (crater.harmonics + 2) + crater.phase) * 0.42
-      + contourNoise * 1.35;
-    const edgeCompleteness = 0.04 + THREE.MathUtils.smoothstep(brokenEdge, -0.12, 0.68) * 0.96;
-    const irregularRim = rawRim * edgeCompleteness;
-    const bowl = normalized < 1 ? Math.pow(1 - normalized, 1.55) : 0;
-    const centralPeak = crater.peakHeight > 0
-      ? Math.exp(-Math.pow(normalized / 0.19, 2)) * crater.peakHeight
-      : 0;
-    displacement += irregularRim * crater.rimHeight - bowl * crater.basinDepth + centralPeak;
-    ridge = Math.max(ridge, irregularRim * (0.76 + crater.rimHeight * 2.4), bowl * 0.14);
-  }
-
+  const broad = fractalNoise(direction, 2.7);
+  const folds = fractalNoise(direction, 8.6);
+  const fine = fractalNoise(direction, 21.5);
+  const phase = broad * 3.4 + folds * 12.5 + fine * 2.8 + direction.x * 2.1 + direction.y * 1.7;
+  const gyri = Math.sin(phase);
+  const ridge = THREE.MathUtils.clamp((1 - Math.abs(gyri) - 0.16) * 1.45, 0, 1);
   return {
-    displacement: THREE.MathUtils.clamp(displacement, -0.29, 0.36),
-    ridge: THREE.MathUtils.clamp(ridge, 0, 1),
+    displacement: broad * 0.025 + folds * 0.012 + gyri * 0.031 + fine * 0.006,
+    ridge,
   };
 }
 
 function terrainRadius(direction: THREE.Vector3) {
-  return SPHERE_RADIUS + terrainProfile(direction).displacement;
+  const d = direction.clone().normalize();
+  const ellipsoid = 1 / Math.sqrt(d.x * d.x / (1.12 * 1.12) + d.y * d.y / (1.06 * 1.06) + d.z * d.z / (0.875 * 0.875));
+  const fissure = Math.exp(-Math.pow(d.x / 0.066, 2)) * (0.62 + Math.abs(d.y) * 0.38);
+  const temporalContour = 0.024 * Math.sin(d.y * 9 + d.z * 4.1) * Math.pow(Math.abs(d.x), 0.35);
+  const anatomicalLobes = BRAIN_LOBES.reduce((sum, lobe) => {
+    const angularDistanceSquared = Math.max(0, 2 - 2 * d.dot(lobe.direction));
+    return sum + lobe.strength * Math.exp(-angularDistanceSquared / (lobe.width * lobe.width));
+  }, 0);
+  return SPHERE_RADIUS * ellipsoid + terrainProfile(d).displacement * 0.55 + temporalContour + anatomicalLobes - fissure * 0.19;
 }
-
-const ANCHORS = [
-  new THREE.Vector3(0.45, -0.12, 2.9),
-  new THREE.Vector3(-1.85, 1.05, 2.15),
-  new THREE.Vector3(1.75, 1.35, 1.9),
-  new THREE.Vector3(-1.65, -1.45, 1.85),
-  new THREE.Vector3(1.75, -1.25, 1.6),
-  new THREE.Vector3(0.05, 2.45, 1.15),
-  new THREE.Vector3(-0.15, -2.5, 1.05),
-  new THREE.Vector3(2.6, 0.15, 0.65),
-].map((anchor) => anchor.normalize());
 
 function seededRandom(seed: number) {
   let value = seed >>> 0;
@@ -600,12 +542,22 @@ function displayGroupName(value: string, locale: Locale) {
 export class SphericalGraph {
   private readonly canvas: HTMLCanvasElement;
   private readonly scene = new THREE.Scene();
-  private readonly camera = new THREE.PerspectiveCamera(42, 1, 0.1, 100);
+  private readonly camera = new THREE.PerspectiveCamera(42, 1, 0.025, 100);
+  private readonly navigationKeys = new Set<string>();
+  private readonly navigationVector = new THREE.Vector3();
+  private readonly lookAngles = new THREE.Euler(0, 0, 0, "YXZ");
+  private manualView = false;
+  private dragPointer: number | null = null;
+  private dragMode: "orbit" | "look" | "pan" = "orbit";
   private readonly renderer: THREE.WebGLRenderer;
   private readonly composer: EffectComposer;
   private readonly bloomPass: UnrealBloomPass;
   private readonly labelRenderer = new CSS2DRenderer();
+  private readonly allLabelCanvas = document.createElement("canvas");
+  private readonly allLabelContext = this.allLabelCanvas.getContext("2d");
+  private readonly labelProjection = new THREE.Vector3();
   private readonly root = new THREE.Group();
+  private readonly proceduralUnderlay = new THREE.Group();
   private readonly networkRoot = new THREE.Group();
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointer = new THREE.Vector2();
@@ -640,6 +592,14 @@ export class SphericalGraph {
   private currentData: GraphData = { nodes: [], edges: [] };
   private noteAdjacency: NoteAdjacency = new Map();
   private readonly nodePositions = new Map<string, THREE.Vector3>();
+  private readonly neuralFiberPaths: NeuralFiberPath[] = [];
+  private neuralPulsePoints: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial> | null = null;
+  private neuralPulseFiberIndices = new Uint16Array();
+  private neuralPulsePhases = new Float32Array();
+  private neuralPulseSpeeds = new Float32Array();
+  private readonly neuralPulsePosition = new THREE.Vector3();
+  private readonly spinalPulses: RoutedPulses;
+  private linkPulses: RoutedPulses | null = null;
   private readonly radiantColorsByGroup = new Map<string, number>();
   private readonly calmColorsByGroup = new Map<string, number>();
   private focusLineRoot = new THREE.Group();
@@ -661,6 +621,14 @@ export class SphericalGraph {
   private velocityX = 0;
   private velocityY = 0;
   private autoRotate: boolean;
+  private breathingEnabled = true;
+  private brightness = 1;
+  private rotationSpeed = 1;
+  private breathingSpeed = 1;
+  private nodeGlow = 1;
+  private connectionIntensity = 1;
+  private bloomIntensity = 1;
+  private graphLineOpacity = 0.25;
   private readonly focusStart = new THREE.Quaternion();
   private readonly focusEnd = new THREE.Quaternion();
   private focusElapsed = 0;
@@ -687,12 +655,12 @@ export class SphericalGraph {
     this.canvas = canvas;
     this.reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     this.autoRotate = !this.reducedMotion;
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: "high-performance" });
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: "high-performance" });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.8));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.96;
-    this.renderer.setClearColor(0x02020b, 1);
+    this.renderer.setClearColor(0x02020b, 0);
     this.camera.position.set(0, 0, 12);
     this.raycaster.params.Points = { threshold: 0.14 };
 
@@ -703,7 +671,10 @@ export class SphericalGraph {
     this.composer.addPass(new OutputPass());
 
     this.labelRenderer.domElement.className = "graph-label-layer";
-    (canvas.parentElement ?? document.body).appendChild(this.labelRenderer.domElement);
+    this.allLabelCanvas.className = "graph-label-layer";
+    this.allLabelCanvas.setAttribute("aria-hidden", "true");
+    this.allLabelCanvas.hidden = true;
+    (canvas.parentElement ?? document.body).append(this.labelRenderer.domElement, this.allLabelCanvas);
 
     this.scene.add(this.createStarfield());
     this.scene.add(new THREE.HemisphereLight(0x8abaff, 0x060214, 0.34));
@@ -711,23 +682,32 @@ export class SphericalGraph {
     terrainLight.position.set(-4.5, 6.5, 8);
     this.scene.add(terrainLight);
     this.scene.add(this.root);
+    this.root.add(this.proceduralUnderlay);
     this.terrainSurface = this.createTerrainSurface();
     this.atmosphere = this.createAtmosphere();
     this.outerAura = this.createOuterAura();
-    this.root.add(this.outerAura);
-    this.root.add(this.terrainSurface);
-    this.root.add(this.atmosphere);
-    this.root.add(this.createShellDust());
-    this.root.add(this.createTerrainAccents());
-    this.root.add(this.createSparkleShell());
-    this.root.add(this.createInnerDust());
+    this.proceduralUnderlay.add(this.outerAura);
+    this.proceduralUnderlay.add(this.terrainSurface);
+    this.proceduralUnderlay.add(this.atmosphere);
+    this.proceduralUnderlay.add(this.createShellDust());
+    this.proceduralUnderlay.add(this.createTerrainAccents());
+    this.proceduralUnderlay.add(this.createSparkleShell());
+    this.proceduralUnderlay.add(this.createInnerDust());
+    this.root.add(this.createNeuralFiberNetwork());
+    this.root.add(this.createNeuralPulsePoints());
+    this.spinalPulses = this.createSpinalPulses();
+    this.root.add(this.spinalPulses.points);
     this.orbitingMotes = this.createOrbitingMotes();
+    // Keep the visual backdrop, but don't draw a halo that competes with the anatomy.
+    this.orbitingMotes.visible = false;
     this.root.add(this.orbitingMotes);
     this.root.add(this.networkRoot);
-    this.root.rotation.set(-0.035, -0.12, 0.015);
+    this.root.rotation.set(0.18, -1.16, -0.04);
     this.setSphereStyle("radiant");
 
     this.bindEvents();
+    // Neural strands alone define the anatomy; no solid surface or mesh.
+    this.proceduralUnderlay.visible = false;
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(canvas.parentElement ?? canvas);
     this.resize();
@@ -739,20 +719,40 @@ export class SphericalGraph {
     this.onHover = onHover;
   }
 
+  setNavigationKey(code: string, pressed: boolean) {
+    if (!['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE'].includes(code)) return;
+    if (pressed) {
+      this.beginManualView();
+      this.navigationKeys.add(code);
+    } else {
+      this.navigationKeys.delete(code);
+    }
+  }
+
+  clearNavigationKeys() {
+    this.navigationKeys.clear();
+  }
+
   setLocale(locale: Locale) {
     this.locale = locale;
   }
 
   setLabelMode(mode: LabelMode) {
     this.labelMode = mode;
-    const hidden = mode === "none" && !this.focusedId;
-    this.labelRenderer.domElement.classList.toggle("is-hidden", hidden);
-    this.labelRenderer.domElement.setAttribute("aria-hidden", String(hidden));
+    this.syncLabelLayers();
     if (mode === "all") this.refreshVisibleBatchedLabels();
     else {
       this.virtualLabelIds.clear();
       this.syncTransientBatchedLabels();
     }
+  }
+
+  private syncLabelLayers() {
+    const useCanvas = this.labelMode === "all" && this.allLabelContext !== null;
+    const hidden = useCanvas || (this.labelMode === "none" && !this.focusedId);
+    this.allLabelCanvas.hidden = !useCanvas;
+    this.labelRenderer.domElement.classList.toggle("is-hidden", hidden);
+    this.labelRenderer.domElement.setAttribute("aria-hidden", String(hidden));
   }
 
   getPrimaryNode() {
@@ -761,6 +761,39 @@ export class SphericalGraph {
 
   getPerformanceTier(): PerformanceTier {
     return this.performanceProfile.tier;
+  }
+
+  setBrightness(value: number) {
+    this.brightness = THREE.MathUtils.clamp(value, 0.01, 1.5);
+    const viewport = this.canvas.parentElement;
+    if (viewport) viewport.style.filter = `brightness(${this.brightness})`;
+  }
+
+  setAutoRotate(enabled: boolean) {
+    this.autoRotate = enabled;
+    if (enabled) { this.velocityX = 0; this.velocityY = 0; }
+  }
+
+  setBreathingEnabled(enabled: boolean) {
+    this.breathingEnabled = enabled;
+    if (!enabled) this.root.scale.setScalar(1);
+  }
+
+  setRotationSpeed(value: number) { this.rotationSpeed = THREE.MathUtils.clamp(value, 0, 2.5); }
+  setBreathingSpeed(value: number) { this.breathingSpeed = THREE.MathUtils.clamp(value, 0.25, 2.5); }
+  setNodeGlow(value: number) {
+    this.nodeGlow = THREE.MathUtils.clamp(value, 0, 2);
+    if (this.batchedNodeCloud) this.batchedNodeCloud.points.material.uniforms.uEnergy.value = (this.sphereStyle === "radiant" ? 1 : 0.78) * this.nodeGlow;
+    this.applyVisualState();
+  }
+  setConnectionIntensity(value: number) {
+    this.connectionIntensity = THREE.MathUtils.clamp(value, 0, 2);
+    if (this.graphLineMaterial) this.graphLineMaterial.opacity = this.graphLineOpacity * this.connectionIntensity;
+  }
+  setBloomIntensity(value: number) {
+    this.bloomIntensity = THREE.MathUtils.clamp(value, 0, 2);
+    const bloomScale = this.performanceProfile.tier === "massive" ? 0.7 : this.performanceProfile.tier === "balanced" ? 0.88 : 1;
+    this.bloomPass.strength = (this.sphereStyle === "radiant" ? 0.92 : 0.86) * bloomScale * this.bloomIntensity;
   }
 
   setCosmicBackground(enabled: boolean) {
@@ -779,7 +812,7 @@ export class SphericalGraph {
     this.atmosphere.material = radiant ? this.radiantAtmosphereMaterial : this.calmAtmosphereMaterial;
     this.renderer.toneMappingExposure = radiant ? 0.98 : 0.97;
     const bloomScale = this.performanceProfile.tier === "massive" ? 0.7 : this.performanceProfile.tier === "balanced" ? 0.88 : 1;
-    this.bloomPass.strength = (radiant ? 0.92 : 0.86) * bloomScale;
+    this.bloomPass.strength = (radiant ? 0.92 : 0.86) * bloomScale * this.bloomIntensity;
     this.bloomPass.radius = radiant ? 0.55 : 0.46;
     this.bloomPass.threshold = radiant ? 0.56 : 0.5;
     if (this.outerAuraMaterial) this.outerAuraMaterial.uniforms.uIntensity.value = radiant ? 0.68 : 0.12;
@@ -800,7 +833,7 @@ export class SphericalGraph {
         "color",
         radiant ? this.batchedNodeCloud.radiantColors : this.batchedNodeCloud.calmColors,
       );
-      this.batchedNodeCloud.points.material.uniforms.uEnergy.value = radiant ? 1 : 0.78;
+      this.batchedNodeCloud.points.material.uniforms.uEnergy.value = (radiant ? 1 : 0.78) * this.nodeGlow;
     }
     this.applyNodePalette();
     if (this.focusedId) {
@@ -837,7 +870,7 @@ export class SphericalGraph {
     this.focusNodeDistances.clear();
     this.focusing = false;
     this.cameraTweening = false;
-    this.camera.position.z = this.defaultCameraZ;
+    if (!this.manualView) this.camera.position.z = this.defaultCameraZ;
     this.degrees.clear();
     this.nodesById.clear();
     this.nodePositions.clear();
@@ -870,7 +903,6 @@ export class SphericalGraph {
     const clusterNodes: GraphNode[] = [];
 
     orderedGroups.forEach(([groupName, notes], groupIndex) => {
-      const anchor = (ANCHORS[groupIndex] ?? this.fibonacciDirection(groupIndex, orderedGroups.length)).clone();
       const cluster: GraphNode = {
         id: `@cluster/${groupName}`,
         title: displayGroupName(groupName, this.locale),
@@ -889,31 +921,53 @@ export class SphericalGraph {
       radiantColorByGroup.set(groupName, radiantColor);
       calmColorByGroup.set(groupName, calmColor);
       clusterNodes.push(cluster);
-      positions.set(cluster.id, anchor.clone().multiplyScalar(terrainRadius(anchor) + 0.045));
+      positions.set(cluster.id, this.sampleNeuralFiber(groupIndex, 0.12 + (groupIndex % 3) * 0.035));
       if (groupIndex === 0) this.primaryNode = cluster;
 
-      const tangentA = new THREE.Vector3().crossVectors(anchor, Math.abs(anchor.y) > 0.88 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0)).normalize();
-      const tangentB = new THREE.Vector3().crossVectors(anchor, tangentA).normalize();
-      notes.forEach((note, noteIndex) => {
-        const angle = noteIndex * Math.PI * (3 - Math.sqrt(5));
-        const spread = Math.min(1.08, 0.22 + Math.sqrt(noteIndex + 0.2) * 0.18);
-        const direction = anchor.clone()
-          .addScaledVector(tangentA, Math.cos(angle) * spread)
-          .addScaledVector(tangentB, Math.sin(angle) * spread)
-          .normalize();
-        const position = direction.multiplyScalar(terrainRadius(direction) + 0.035 + ((noteIndex % 3) - 1) * 0.022);
-        positions.set(note.id, position);
-      });
+    });
+
+    // Interleave folders, then place every note directly on a nerve strand.
+    const distributedNotes: GraphNode[] = [];
+    const maxGroupSize = Math.max(0, ...orderedGroups.map(([, notes]) => notes.length));
+    for (let depth = 0; depth < maxGroupSize; depth += 1) {
+      for (const [, notes] of orderedGroups) {
+        const note = notes[depth];
+        if (note) distributedNotes.push(note);
+      }
+    }
+    const fiberCount = this.neuralFiberPaths.length;
+    distributedNotes.forEach((note, index) => {
+      const fiberIndex = index % fiberCount;
+      const rankOnFiber = Math.floor(index / fiberCount);
+      const notesOnFiber = Math.ceil((distributedNotes.length - fiberIndex) / fiberCount);
+      const alongFiber = 0.2 + ((rankOnFiber + 0.5) / notesOnFiber) * 0.6;
+      positions.set(note.id, this.sampleNeuralFiber(fiberIndex, alongFiber));
     });
 
     positions.forEach((position, id) => this.nodePositions.set(id, position.clone()));
     radiantColorByGroup.forEach((color, group) => this.radiantColorsByGroup.set(group, color));
     calmColorByGroup.forEach((color, group) => this.calmColorsByGroup.set(group, color));
 
-    this.networkRoot.add(this.createAmbientNetwork());
-    const graphLines = this.createGraphLines(data, orderedGroups, clusterNodes, positions, radiantColorByGroup);
+    // The ambient spherical cage is intentionally disabled in the brain view.
+    const ambientShell = this.createAmbientNetwork();
+    ambientShell.visible = false;
+    this.networkRoot.add(ambientShell);
+    const graphLines = this.createGraphLines(data, positions, radiantColorByGroup);
     this.graphLineMaterial = graphLines.material;
+    this.graphLineOpacity = 0.25;
+    this.graphLineMaterial.opacity = this.graphLineOpacity * this.connectionIntensity;
     this.networkRoot.add(graphLines);
+    const links = graphLines.geometry.getAttribute("position");
+    const routeCount = Math.min(links.count / 2, this.performanceProfile.tier === "massive" ? 100 : 170);
+    const routes = Array.from({ length: routeCount }, (_, i) => {
+      const start = Math.floor(i * (links.count / 2) / routeCount) * 2;
+      return new THREE.LineCurve3(
+        new THREE.Vector3().fromBufferAttribute(links, start),
+        new THREE.Vector3().fromBufferAttribute(links, start + 1),
+      );
+    });
+    this.linkPulses = this.createRoutedPulses(routes, 0x60dcff, 0.085, 0.28, 0x6c696e6b);
+    this.networkRoot.add(this.linkPulses.points);
     this.focusLineRoot = new THREE.Group();
     this.focusLineRoot.renderOrder = 4;
     this.networkRoot.add(this.focusLineRoot);
@@ -923,7 +977,7 @@ export class SphericalGraph {
     const importantLabelCount = Math.min(15, Math.max(8, Math.round(Math.sqrt(data.nodes.length) * 2.8)));
     const importantLabelIds = new Set(rankedNotes.slice(0, importantLabelCount).map((node) => node.id));
 
-    clusterNodes.forEach((cluster, index) => {
+    clusterNodes.forEach((cluster) => {
       const visual = this.createNodeVisual(
         cluster,
         positions.get(cluster.id)!,
@@ -934,13 +988,6 @@ export class SphericalGraph {
       );
       this.nodeVisuals.push(visual);
       this.networkRoot.add(visual.group);
-      if (index === 0) {
-        this.networkRoot.add(this.createHubRings(
-          positions.get(cluster.id)!,
-          radiantColorByGroup.get(cluster.group)!,
-          calmColorByGroup.get(cluster.group)!,
-        ));
-      }
     });
 
     if (this.performanceProfile.batchedNotes) {
@@ -986,11 +1033,10 @@ export class SphericalGraph {
     this.focusDepth = normalizeFocusDepth(depth);
     this.focusedId = id;
     this.virtualLabelIds.clear();
-    this.labelRenderer.domElement.classList.remove("is-hidden");
-    this.labelRenderer.domElement.setAttribute("aria-hidden", "false");
+    this.syncLabelLayers();
     this.focusNodeDistances = focusDistances(this.currentData, focusedNode, this.focusDepth, this.noteAdjacency);
     this.focusNode(id);
-    this.startCameraTween(this.canvas.clientWidth < 720 ? 18.8 : 10.45, 0.9);
+    if (!this.manualView) this.startCameraTween(this.canvas.clientWidth < 720 ? 18.8 : 10.45, 0.9);
     this.updateFocusLines(focusedNode);
     this.applyVisualState();
     return focusedNoteCount(this.currentData, this.focusNodeDistances);
@@ -1006,11 +1052,9 @@ export class SphericalGraph {
     this.focusNodeDistances.clear();
     if (clearSelection) this.selectedId = null;
     this.clearFocusLines();
-    if (this.graphLineMaterial) this.graphLineMaterial.opacity = 0.25;
-    const labelsHidden = this.labelMode === "none";
-    this.labelRenderer.domElement.classList.toggle("is-hidden", labelsHidden);
-    this.labelRenderer.domElement.setAttribute("aria-hidden", String(labelsHidden));
-    this.startCameraTween(this.defaultCameraZ, 0.76);
+    if (this.graphLineMaterial) { this.graphLineOpacity = 0.25; this.graphLineMaterial.opacity = this.graphLineOpacity * this.connectionIntensity; }
+    this.syncLabelLayers();
+    if (!this.manualView) this.startCameraTween(this.defaultCameraZ, 0.76);
     if (this.labelMode === "all") this.refreshVisibleBatchedLabels();
     this.applyVisualState();
   }
@@ -1019,7 +1063,10 @@ export class SphericalGraph {
     const position = this.nodePositions.get(id);
     if (!position) return;
     this.selectedId = id;
-    this.autoRotate = false;
+    if (this.manualView) {
+      this.applyVisualState();
+      return;
+    }
     this.velocityX = 0;
     this.velocityY = 0;
     const localDirection = position.clone().normalize();
@@ -1057,7 +1104,7 @@ export class SphericalGraph {
 
   private updateFocusLines(focusedNode: GraphNode) {
     this.clearFocusLines();
-    if (this.graphLineMaterial) this.graphLineMaterial.opacity = 0.055;
+    if (this.graphLineMaterial) { this.graphLineOpacity = 0.055; this.graphLineMaterial.opacity = this.graphLineOpacity * this.connectionIntensity; }
 
     const linePositions: number[] = [];
     const lineColors: number[] = [];
@@ -1163,7 +1210,7 @@ export class SphericalGraph {
   }
 
   private createTerrainSurface() {
-    const geometry = this.createTerrainGeometry(128, 96);
+    const geometry = this.createTerrainGeometry(192, 144);
     const positions = geometry.getAttribute("position") as THREE.BufferAttribute;
     const elevations = new Float32Array(positions.count);
     const ridges = new Float32Array(positions.count);
@@ -1275,6 +1322,8 @@ export class SphericalGraph {
 
         void main() {
           vec3 direction = normalize(vDirection);
+          float longitudinalFissure = exp(-pow(direction.x * 34.0, 2.0))
+            * smoothstep(0.12, 0.7, abs(direction.y) + abs(direction.z));
           float flowTime = uTime * 0.035;
           float broad = fbm(direction * 1.75 + vec3(flowTime, -flowTime * 0.7, flowTime * 0.45));
           float fold = fbm(direction * 3.6 + vec3(broad * 2.25, -broad * 1.4, broad * 1.8));
@@ -1315,10 +1364,11 @@ export class SphericalGraph {
           color += rimColor * (fresnel * (0.27 + ribbons * 0.28) + hardRim * 0.58);
           color += mix(uHot, uCyan, 0.46) * broadSheen * (0.045 + ribbons * 0.11);
           color += uHot * sharpSheen * (0.12 + ribbonCore * 0.34);
+          color = mix(color, uDeepIndigo * 0.18, longitudinalFissure * 0.72);
 
           float hotCore = pow(clamp(ribbonCore * 0.68 + filament * 0.16 + vRidge * 0.32, 0.0, 1.0), 7.1);
           color = mix(color, uHot * 0.86 + ribbonColor * 0.78, hotCore * 0.24);
-          float alpha = 0.76 + vElevation * 0.05 + ribbons * 0.06 + fresnel * 0.105;
+          float alpha = 0.4 + vElevation * 0.07 + ribbons * 0.1 + fresnel * 0.22;
           color = clamp(color, vec3(0.0), vec3(1.65));
           gl_FragColor = vec4(color, clamp(alpha, 0.0, 1.0));
         }
@@ -1331,7 +1381,7 @@ export class SphericalGraph {
   }
 
   private createAtmosphere() {
-    const geometry = this.createTerrainGeometry(96, 72);
+    const geometry = this.createTerrainGeometry(144, 108);
     const sharedVertexShader = `
       varying vec3 vWorldNormal;
       varying vec3 vWorldPosition;
@@ -1403,7 +1453,7 @@ export class SphericalGraph {
   }
 
   private createOuterAura() {
-    const geometry = this.createTerrainGeometry(96, 72);
+    const geometry = this.createTerrainGeometry(144, 108);
     this.outerAuraMaterial = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
@@ -1487,7 +1537,7 @@ export class SphericalGraph {
     for (let index = 0; index < count; index += 1) {
       const direction = this.randomDirection(random);
       const profile = terrainProfile(direction);
-      const radius = SPHERE_RADIUS + profile.displacement + (random() - 0.5) * (0.055 + profile.ridge * 0.08);
+      const radius = terrainRadius(direction) + (random() - 0.5) * (0.055 + profile.ridge * 0.08);
       positions[index * 3] = direction.x * radius;
       positions[index * 3 + 1] = direction.y * radius;
       positions[index * 3 + 2] = direction.z * radius;
@@ -1532,7 +1582,7 @@ export class SphericalGraph {
     const addParticle = (direction: THREE.Vector3) => {
       const profile = terrainProfile(direction);
       const spray = Math.pow(random(), 5.2) * (0.035 + profile.ridge * 0.19) + (random() - 0.5) * 0.025;
-      const radius = SPHERE_RADIUS + profile.displacement + spray;
+      const radius = terrainRadius(direction) + spray;
       positions.push(direction.x * radius, direction.y * radius, direction.z * radius);
 
       const whiteChance = random();
@@ -1552,24 +1602,7 @@ export class SphericalGraph {
       calmColors.push(calmBase[0] * calmBrightness, calmBase[1] * calmBrightness, calmBase[2] * calmBrightness);
     };
 
-    for (const crater of TERRAIN_CRATERS) {
-      const requestedCount = Math.round((620 + crater.angularRadius * 2550) * density);
-      for (let index = 0; index < requestedCount; index += 1) {
-        const angle = random() * Math.PI * 2;
-        const radialBias = Math.pow(random(), 0.62) * 1.28;
-        const distance = crater.angularRadius * radialBias;
-        const tangent = crater.tangentA.clone()
-          .multiplyScalar(Math.cos(angle))
-          .addScaledVector(crater.tangentB, Math.sin(angle));
-        const direction = crater.center.clone()
-          .multiplyScalar(Math.cos(distance))
-          .addScaledVector(tangent, Math.sin(distance))
-          .normalize();
-        addParticle(direction);
-      }
-    }
-
-    const globalCount = Math.round(5200 * density);
+    const globalCount = Math.round(9800 * density);
     for (let index = 0; index < globalCount; index += 1) {
       const direction = this.randomDirection(random);
       const profile = terrainProfile(direction);
@@ -1595,6 +1628,152 @@ export class SphericalGraph {
     return this.registerStyledPointCloud(points, calmAttribute, radiantAttribute, 0.88, 0.96, 0.032, 0.039);
   }
 
+  private createNeuralFiberNetwork() {
+    const random = seededRandom(0x6b726169);
+    const paths = sampleEvenly(brainContours, window.innerWidth < 720 ? 300 : brainContours.length);
+    const positions: number[] = [];
+    const colors: number[] = [];
+    const palette = [0x32a9ff, 0x7552ff, 0xf02acb, 0xff743e, 0x86d8ff].map((color) => new THREE.Color(color));
+
+    for (const contour of paths) {
+      const phase = random() * Math.PI * 2;
+      const colorA = palette[Math.floor(random() * palette.length)]!;
+      const colorB = palette[Math.floor(random() * palette.length)]!;
+      const points: THREE.Vector3[] = [];
+
+      for (let i = 0; i < contour.length; i += 3) {
+        const t = i / (contour.length - 3);
+        const point = new THREE.Vector3(contour[i], contour[i + 1], contour[i + 2]).multiplyScalar(0.001);
+        const previous = points.at(-1);
+        points.push(point);
+        if (previous) {
+          positions.push(previous.x, previous.y, previous.z, point.x, point.y, point.z);
+          const color = colorA.clone().lerp(colorB, t);
+          const intensity = 0.68 + 0.32 * Math.sin(t * Math.PI * 4 + phase) ** 2;
+          colors.push(color.r * intensity, color.g * intensity, color.b * intensity);
+          colors.push(color.r * intensity, color.g * intensity, color.b * intensity);
+        }
+      }
+      this.neuralFiberPaths.push({ points });
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+    const fibers = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.56,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+    }));
+    fibers.renderOrder = 1;
+    return fibers;
+  }
+
+  private sampleNeuralFiber(fiberIndex: number, t: number, target = new THREE.Vector3()) {
+    const path = this.neuralFiberPaths[fiberIndex % this.neuralFiberPaths.length];
+    if (!path?.points.length) return target.set(0, 0, 0);
+    const location = THREE.MathUtils.clamp(t, 0, 1) * (path.points.length - 1);
+    const index = Math.floor(location);
+    const fraction = location - index;
+    return target.copy(path.points[index]!).lerp(path.points[Math.min(index + 1, path.points.length - 1)]!, fraction);
+  }
+
+  private createNeuralPulsePoints() {
+    const fiberCount = this.neuralFiberPaths.length;
+    const count = Math.min(fiberCount, window.innerWidth < 720 ? 120 : 300);
+    const positions = new Float32Array(count * 3);
+    const colors = new Float32Array(count * 3);
+    this.neuralPulseFiberIndices = new Uint16Array(count);
+    this.neuralPulsePhases = new Float32Array(count);
+    this.neuralPulseSpeeds = new Float32Array(count);
+    const palette = [0x83eaff, 0xbc72ff, 0xff69e1, 0xffad64].map((color) => new THREE.Color(color));
+    const random = seededRandom(0x70756c73);
+    for (let index = 0; index < count; index += 1) {
+      const fiberIndex = Math.floor(index * fiberCount / count);
+      const color = palette[index % palette.length]!;
+      this.neuralPulseFiberIndices[index] = fiberIndex;
+      this.neuralPulsePhases[index] = random();
+      this.neuralPulseSpeeds[index] = 0.075 + random() * 0.08;
+      color.toArray(colors, index * 3);
+      this.sampleNeuralFiber(fiberIndex, this.neuralPulsePhases[index]!).toArray(positions, index * 3);
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+    this.neuralPulsePoints = new THREE.Points(geometry, new THREE.PointsMaterial({
+      size: 0.105,
+      map: this.glowTexture,
+      transparent: true,
+      opacity: 0.96,
+      vertexColors: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+      sizeAttenuation: true,
+    }));
+    this.neuralPulsePoints.frustumCulled = false;
+    this.neuralPulsePoints.renderOrder = 3;
+    return this.neuralPulsePoints;
+  }
+
+  private createSpinalPulses() {
+    // Atlas coordinates, from the upper brainstem down through the medulla.
+    const routes = Array.from({ length: 25 }, (_, i) => {
+      const offset = ((i % 5) - 2) * 0.105;
+      return new THREE.CatmullRomCurve3([
+        new THREE.Vector3(offset * 2.2, -1.38, -0.30),
+        new THREE.Vector3(offset * 1.5, -1.93, -0.42),
+        new THREE.Vector3(offset, -2.48, -0.58),
+        new THREE.Vector3(offset * 0.85, -3.07, -0.80),
+      ]);
+    });
+    // Reverse at each endpoint so the spinal firing travels both down and up the brainstem.
+    return this.createRoutedPulses(routes, 0xffb36f, 0.14, 0.46, 0x7370696e, true);
+  }
+
+  private createRoutedPulses(routes: THREE.Curve<THREE.Vector3>[], color: number, size: number, speed: number, seed: number, pingPong = false): RoutedPulses {
+    const random = seededRandom(seed);
+    const geometry = new THREE.BufferGeometry();
+    for (const attribute of ["position", "color"]) {
+      geometry.setAttribute(attribute, new THREE.BufferAttribute(new Float32Array(routes.length * 3), 3).setUsage(THREE.DynamicDrawUsage));
+    }
+    const points = new THREE.Points(geometry, new THREE.PointsMaterial({
+      size, map: this.glowTexture, vertexColors: true, transparent: true,
+      blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
+    }));
+    points.visible = !this.reducedMotion && routes.length > 0;
+    points.frustumCulled = false;
+    points.renderOrder = 4;
+    const batch = {
+      points, routes, color: new THREE.Color(color), pingPong,
+      phases: Float32Array.from(routes, () => random()),
+      speeds: Float32Array.from(routes, () => speed * (0.75 + random() * 0.5)),
+    };
+    this.updateRoutedPulses(batch, 0, 0);
+    return batch;
+  }
+
+  private updateRoutedPulses(batch: RoutedPulses, elapsed: number, opacity: number) {
+    if (!batch.points.visible) return;
+    batch.points.material.opacity = Math.min(1, opacity);
+    if (opacity <= 0) return;
+    const positions = batch.points.geometry.getAttribute("position");
+    const colors = batch.points.geometry.getAttribute("color");
+    for (let i = 0; i < batch.routes.length; i += 1) {
+      const phase = (batch.phases[i] + elapsed * batch.speeds[i]) % 1;
+      const t = batch.pingPong ? (phase < 0.5 ? phase * 2 : (1 - phase) * 2) : phase;
+      const point = batch.routes[i].getPointAt(t, this.neuralPulsePosition);
+      positions.setXYZ(i, point.x, point.y, point.z);
+      const fade = Math.min(1, t * 8, (1 - t) * 8);
+      colors.setXYZ(i, batch.color.r * fade, batch.color.g * fade, batch.color.b * fade);
+    }
+    positions.needsUpdate = true;
+    colors.needsUpdate = true;
+  }
+
   private createInnerDust() {
     const random = seededRandom(309);
     const count = window.innerWidth < 720 ? 500 : 1100;
@@ -1603,7 +1782,7 @@ export class SphericalGraph {
     const calmColors = new Float32Array(count * 3);
     for (let index = 0; index < count; index += 1) {
       const direction = this.randomDirection(random);
-      const radius = SPHERE_RADIUS * Math.cbrt(random()) * 0.96;
+      const radius = terrainRadius(direction) * Math.cbrt(random()) * 0.96;
       positions[index * 3] = direction.x * radius;
       positions[index * 3 + 1] = direction.y * radius;
       positions[index * 3 + 2] = direction.z * radius;
@@ -1642,7 +1821,7 @@ export class SphericalGraph {
     for (let index = 0; index < count; index += 1) {
       const direction = this.randomDirection(random);
       const profile = terrainProfile(direction);
-      const radius = SPHERE_RADIUS + profile.displacement + (random() - 0.5) * (0.13 + profile.ridge * 0.12);
+      const radius = terrainRadius(direction) + (random() - 0.5) * (0.13 + profile.ridge * 0.12);
       positions[index * 3] = direction.x * radius;
       positions[index * 3 + 1] = direction.y * radius;
       positions[index * 3 + 2] = direction.z * radius;
@@ -1693,7 +1872,7 @@ export class SphericalGraph {
       const direction = this.randomDirection(random);
       const profile = terrainProfile(direction);
       const altitude = -0.012 + Math.pow(random(), 1.7) * (0.16 + profile.ridge * 0.14);
-      const radius = SPHERE_RADIUS + profile.displacement + altitude;
+      const radius = terrainRadius(direction) + altitude;
       positions[index * 3] = direction.x * radius;
       positions[index * 3 + 1] = direction.y * radius;
       positions[index * 3 + 2] = direction.z * radius;
@@ -1890,8 +2069,6 @@ export class SphericalGraph {
 
   private createGraphLines(
     data: GraphData,
-    orderedGroups: Array<[string, GraphNode[]]>,
-    clusters: GraphNode[],
     positions: Map<string, THREE.Vector3>,
     colors: Map<string, number>,
   ) {
@@ -1901,13 +2078,6 @@ export class SphericalGraph {
       linePositions.push(source.x, source.y, source.z, target.x, target.y, target.z);
       lineColors.push(sourceColor.r, sourceColor.g, sourceColor.b, targetColor.r, targetColor.g, targetColor.b);
     };
-
-    orderedGroups.forEach(([groupName, notes], index) => {
-      const cluster = clusters[index];
-      const clusterPosition = positions.get(cluster.id)!;
-      const color = new THREE.Color(colors.get(groupName));
-      notes.forEach((note) => addLine(clusterPosition, positions.get(note.id)!, color, color));
-    });
 
     const nodeById = new Map(data.nodes.map((node) => [node.id, node]));
     sampleEvenly(data.edges, this.performanceProfile.maxGraphEdges).forEach((edge) => {
@@ -2108,7 +2278,7 @@ export class SphericalGraph {
   private refreshVisibleBatchedLabels() {
     const cloud = this.batchedNodeCloud;
     this.virtualLabelIds.clear();
-    if (!cloud || this.labelMode !== "all" || this.focusedId || this.search) {
+    if (!cloud || this.allLabelContext || this.labelMode !== "all" || this.focusedId || this.search) {
       this.syncTransientBatchedLabels();
       return;
     }
@@ -2126,6 +2296,36 @@ export class SphericalGraph {
     sampleEvenly(frontFacing, this.performanceProfile.baseLabelBudget)
       .forEach((id) => this.virtualLabelIds.add(id));
     this.syncTransientBatchedLabels();
+  }
+
+  private closeLabelOpacity(worldPosition: THREE.Vector3) {
+    const distanceSquared = worldPosition.distanceToSquared(this.camera.position);
+    return 1 - THREE.MathUtils.smoothstep(distanceSquared, 3 ** 2, 5 ** 2);
+  }
+
+  private renderAllLabels() {
+    const ctx = this.allLabelContext;
+    if (!ctx) return;
+    const { width, height } = this.allLabelCanvas;
+    ctx.clearRect(0, 0, width, height);
+    const scale = this.renderer.getPixelRatio();
+    ctx.font = `${(width / scale < 760 ? 8 : 10) * scale}px system-ui, sans-serif`;
+    ctx.textBaseline = "bottom";
+    const point = this.labelProjection;
+    // Draw directly to canvas instead of mounting thousands of DOM labels.
+    for (const [id, position] of this.nodePositions) {
+      const node = this.nodesById.get(id);
+      if (!node || (this.focusedId && !this.focusNodeDistances.has(id)) || !this.nodeMatchesSearch(node)) continue;
+      point.copy(position).applyMatrix4(this.networkRoot.matrixWorld);
+      const opacity = this.closeLabelOpacity(point);
+      if (opacity === 0) continue;
+      point.project(this.camera);
+      if (Math.abs(point.x) > 1 || Math.abs(point.y) > 1 || Math.abs(point.z) > 1) continue;
+      ctx.globalAlpha = opacity;
+      ctx.fillStyle = id === this.selectedId ? "#f5dfec" : "#d4deef";
+      ctx.fillText(node.title, (point.x + 1) * width / 2 + 4 * scale, (1 - point.y) * height / 2 - 2 * scale);
+    }
+    ctx.globalAlpha = 1;
   }
 
   private applyBatchedVisualState() {
@@ -2173,7 +2373,7 @@ export class SphericalGraph {
           || (this.labelMode === "important" && (important || selected || hovered || Boolean(this.search && matches)));
       const distanceOpacity = focusDistance === undefined ? 1 : Math.max(0.42, 1 - focusDistance * 0.2);
       const opacity = modeMatch && matches
-        ? THREE.MathUtils.smoothstep(facing, -0.12, 0.34) * distanceOpacity
+        ? (this.labelMode === "all" ? this.closeLabelOpacity(this.tempWorld) : THREE.MathUtils.smoothstep(facing, -0.12, 0.34)) * distanceOpacity
         : 0;
       const element = object.element;
       element.classList.toggle("is-selected", selected);
@@ -2231,8 +2431,13 @@ export class SphericalGraph {
       alphaTest: 0.012,
     }));
     marker.scale.setScalar(radius * (cluster ? 5.6 : 5));
-    const glowSize = radius * (cluster ? 6.4 : 5.8);
-    glow.scale.setScalar(glowSize);
+    glow.scale.setScalar(cluster ? 0.09 : radius * 5.8);
+    // Cluster navigation still works, but shows only a small glow, not a disc or rings.
+    if (cluster) {
+      marker.visible = false;
+      core.visible = false;
+      inner.visible = false;
+    }
     group.add(glow, marker, core, inner);
 
     const hit = new THREE.Mesh(
@@ -2264,58 +2469,6 @@ export class SphericalGraph {
       calmColor,
       radiantColor,
     };
-  }
-
-  private createHubRings(position: THREE.Vector3, radiantColorValue: number, calmColorValue: number) {
-    const group = new THREE.Group();
-    group.position.copy(position);
-    group.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), position.clone().normalize());
-    [0.22, 0.34, 0.48, 0.63].forEach((radius, index) => {
-      const points = Array.from({ length: 72 }, (_, pointIndex) => {
-        const angle = (pointIndex / 72) * Math.PI * 2;
-        return new THREE.Vector3(Math.cos(angle) * radius, Math.sin(angle) * radius, 0);
-      });
-      const material = new THREE.LineBasicMaterial({
-        color: this.sphereStyle === "radiant" ? radiantColorValue : calmColorValue,
-        transparent: true,
-        opacity: 0.48 - index * 0.085,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      });
-      this.styledLineMaterials.push({
-        material,
-        calmColor: new THREE.Color(calmColorValue),
-        radiantColor: new THREE.Color(radiantColorValue),
-      });
-      const ring = new THREE.LineLoop(
-        new THREE.BufferGeometry().setFromPoints(points),
-        material,
-      );
-      group.add(ring);
-    });
-    const spokePositions: number[] = [];
-    for (let index = 0; index < 20; index += 1) {
-      const angle = (index / 20) * Math.PI * 2;
-      spokePositions.push(0, 0, 0, Math.cos(angle) * 0.64, Math.sin(angle) * 0.64, 0);
-    }
-    const spokeMaterial = new THREE.LineBasicMaterial({
-      color: this.sphereStyle === "radiant" ? radiantColorValue : calmColorValue,
-      transparent: true,
-      opacity: 0.18,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    });
-    this.styledLineMaterials.push({
-      material: spokeMaterial,
-      calmColor: new THREE.Color(calmColorValue),
-      radiantColor: new THREE.Color(radiantColorValue),
-    });
-    const spokes = new THREE.LineSegments(
-      new THREE.BufferGeometry().setAttribute("position", new THREE.Float32BufferAttribute(spokePositions, 3)),
-      spokeMaterial,
-    );
-    group.add(spokes);
-    return group;
   }
 
   private applyVisualState() {
@@ -2380,7 +2533,7 @@ export class SphericalGraph {
       core.material.opacity = visibility * (isCluster ? 0.92 : 0.78) * coreEnergy;
       inner.material.opacity = visibility * (isCluster ? 0.98 : 0.88) * coreEnergy;
       marker.material.opacity = visibility * (selected || hovered ? 1 : isCluster ? 0.88 : 0.72) * markerEnergy;
-      glow.material.opacity = visibility * (selected || hovered ? 0.78 : isCluster ? 0.5 : 0.3) * glowEnergy;
+      glow.material.opacity = visibility * (selected || hovered ? 0.78 : isCluster ? 0.5 : 0.3) * glowEnergy * this.nodeGlow;
 
       const pulse = selected && !this.reducedMotion ? 1 + Math.sin(elapsed * 2.4) * 0.022 : 1;
       const targetScale = ((group.userData.targetScale as number | undefined) ?? visual.baseScale) * pulse;
@@ -2399,7 +2552,7 @@ export class SphericalGraph {
               || (this.search.length > 0 && searchMatch)
             ));
         const opacity = modeMatch && searchMatch
-          ? THREE.MathUtils.smoothstep(facing, -0.12, 0.34) * focusVisibility
+          ? (this.labelMode === "all" ? this.closeLabelOpacity(this.tempWorld) : THREE.MathUtils.smoothstep(facing, -0.12, 0.34)) * focusVisibility
           : 0;
         label.element.style.opacity = String(opacity);
         label.element.style.visibility = opacity < 0.06 ? "hidden" : "visible";
@@ -2408,29 +2561,91 @@ export class SphericalGraph {
     this.updateBatchedLabels();
   }
 
+  resetView() {
+    this.manualView = false;
+    this.focusing = false;
+    this.cameraTweening = false;
+    this.navigationKeys.clear();
+    this.velocityX = this.velocityY = 0;
+    this.camera.position.set(0, 0, this.defaultCameraZ);
+    this.camera.quaternion.identity();
+    this.camera.updateMatrixWorld(true);
+    this.root.rotation.set(0.18, -1.16, -0.04);
+  }
+
+  private beginManualView() {
+    this.manualView = true;
+    this.focusing = false;
+    this.cameraTweening = false;
+    this.velocityX = this.velocityY = 0;
+  }
+
+  private moveCamera(direction: THREE.Vector3, distance: number) {
+    this.camera.position.addScaledVector(direction, distance).clampLength(0, 28);
+    this.camera.updateMatrixWorld(true);
+  }
+
+  private updateNavigation(delta: number) {
+    if (!this.navigationKeys.size) return;
+    const key = (code: string) => Number(this.navigationKeys.has(code));
+    const direction = this.navigationVector.set(key("KeyD") - key("KeyA"), key("KeyE") - key("KeyQ"), key("KeyS") - key("KeyW"));
+    if (direction.lengthSq() > 0) this.moveCamera(direction.normalize().applyQuaternion(this.camera.quaternion), 3.2 * delta);
+  }
+
   private bindEvents() {
+    this.canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+    this.canvas.addEventListener("blur", () => this.navigationKeys.clear());
+    const keyboardRoot = this.canvas.getRootNode();
+    keyboardRoot.addEventListener("keydown", (rawEvent) => {
+      const event = rawEvent as KeyboardEvent;
+      const editable = event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])');
+      if (editable || event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.code === "KeyR") { event.preventDefault(); this.resetView(); return; }
+      if (!["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE"].includes(event.code)) return;
+      event.preventDefault();
+      this.setNavigationKey(event.code, true);
+    });
+    keyboardRoot.addEventListener("keyup", (rawEvent) => this.setNavigationKey((rawEvent as KeyboardEvent).code, false));
+    this.canvas.ownerDocument.defaultView?.addEventListener("blur", () => this.clearNavigationKeys());
     this.canvas.addEventListener("pointerdown", (event) => {
+      if (this.dragPointer !== null || (event.button !== 0 && event.button !== 2)) return;
+      this.canvas.focus({ preventScroll: true });
+      this.dragPointer = event.pointerId;
       this.dragging = true;
-      this.moved = false;
+      this.dragMode = event.button === 2 || event.shiftKey ? "pan" : event.altKey || this.camera.position.lengthSq() < 18 ? "look" : "orbit";
+      this.moved = this.dragMode === "pan" || event.altKey;
       this.focusing = false;
       this.lastX = event.clientX;
       this.lastY = event.clientY;
       this.velocityX = 0;
       this.velocityY = 0;
-      this.autoRotate = false;
       this.canvas.setPointerCapture(event.pointerId);
     });
     this.canvas.addEventListener("pointermove", (event) => {
-      if (this.dragging) {
+      if (this.dragPointer === event.pointerId) {
         const dx = event.clientX - this.lastX;
         const dy = event.clientY - this.lastY;
         if (Math.abs(dx) + Math.abs(dy) > 2) this.moved = true;
-        this.velocityY = dx * 0.0035;
-        this.velocityX = dy * 0.0035;
-        this.root.rotation.y += this.velocityY;
-        this.root.rotation.x += this.velocityX;
+        if (this.dragMode === "pan") {
+          this.beginManualView();
+          const direction = this.navigationVector.set(-dx, dy, 0).applyQuaternion(this.camera.quaternion);
+          this.moveCamera(direction, 0.0015 * Math.max(1.25, this.camera.position.length()));
+        } else if (this.dragMode === "look") {
+          this.beginManualView();
+          this.lookAngles.setFromQuaternion(this.camera.quaternion);
+          this.lookAngles.y -= dx * 0.0035;
+          this.lookAngles.x = THREE.MathUtils.clamp(this.lookAngles.x - dy * 0.0035, -1.54, 1.54);
+          this.camera.quaternion.setFromEuler(this.lookAngles);
+          this.camera.updateMatrixWorld(true);
+        } else {
+          this.velocityY = dx * 0.0035;
+          this.velocityX = dy * 0.0035;
+          this.root.rotation.y += this.velocityY;
+          this.root.rotation.x += this.velocityX;
+        }
         this.lastX = event.clientX;
         this.lastY = event.clientY;
+        if (this.moved) return;
       }
       this.updatePointer(event);
       const node = this.pickNode();
@@ -2442,9 +2657,16 @@ export class SphericalGraph {
       }
       this.onHover(node ?? null, event.clientX, event.clientY);
     });
-    this.canvas.addEventListener("pointerup", (event) => {
+    this.canvas.addEventListener("lostpointercapture", (event) => {
+      if (this.dragPointer !== event.pointerId) return;
+      this.dragPointer = null;
       this.dragging = false;
-      this.canvas.releasePointerCapture(event.pointerId);
+    });
+    this.canvas.addEventListener("pointerup", (event) => {
+      if (this.dragPointer !== event.pointerId) return;
+      this.dragPointer = null;
+      this.dragging = false;
+      if (this.canvas.hasPointerCapture(event.pointerId)) this.canvas.releasePointerCapture(event.pointerId);
       if (this.moved) return;
       this.updatePointer(event);
       const node = this.pickNode();
@@ -2453,10 +2675,9 @@ export class SphericalGraph {
       } else {
         this.clearFocus(true);
       }
-      this.onSelect(node ?? null);
+      this.onSelect(node ?? null, event.clientX, event.clientY);
     });
     this.canvas.addEventListener("pointerleave", () => {
-      this.dragging = false;
       this.hoveredId = null;
       this.canvas.classList.remove("is-hovering-node");
       this.applyVisualState();
@@ -2464,14 +2685,18 @@ export class SphericalGraph {
     });
     this.canvas.addEventListener("wheel", (event) => {
       event.preventDefault();
-      this.camera.position.z = THREE.MathUtils.clamp(this.camera.position.z + event.deltaY * 0.007, 7.1, 26);
-      this.autoRotate = false;
-      this.focusing = false;
-      this.cameraTweening = false;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.canvas.clientHeight : 1;
+      const distance = THREE.MathUtils.clamp(-event.deltaY * unit * 0.009, -1.8, 1.8);
+      if (!distance) return;
+      this.canvas.focus({ preventScroll: true });
+      this.beginManualView();
+      this.updatePointer(event);
+      this.raycaster.setFromCamera(this.pointer, this.camera);
+      this.moveCamera(this.raycaster.ray.direction, distance);
     }, { passive: false });
   }
 
-  private updatePointer(event: PointerEvent) {
+  private updatePointer(event: MouseEvent) {
     const rect = this.canvas.getBoundingClientRect();
     this.pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
@@ -2497,11 +2722,18 @@ export class SphericalGraph {
     const height = Math.max(parent.clientHeight, 1);
     this.camera.aspect = width / height;
     this.defaultCameraZ = width < 720 ? 21.5 : 12;
-    this.camera.position.z = this.focusedId ? (width < 720 ? 18.8 : 10.45) : this.defaultCameraZ;
+    if (!this.manualView && !this.cameraTweening) {
+      this.camera.position.z = this.focusedId ? (width < 720 ? 18.8 : 10.45) : this.defaultCameraZ;
+    }
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height, false);
     this.composer.setSize(width, height);
     this.labelRenderer.setSize(width, height);
+    const scale = this.renderer.getPixelRatio();
+    this.allLabelCanvas.width = Math.round(width * scale);
+    this.allLabelCanvas.height = Math.round(height * scale);
+    this.allLabelCanvas.style.width = `${width}px`;
+    this.allLabelCanvas.style.height = `${height}px`;
     if (this.orbitingMotes) {
       this.orbitingMotes.material.uniforms.uPixelRatio.value = Math.min(
         window.devicePixelRatio,
@@ -2553,11 +2785,23 @@ export class SphericalGraph {
       const timeUniform = material.uniforms.uTime;
       if (timeUniform) timeUniform.value = materialTime;
     });
+    if (this.neuralPulsePoints && !this.reducedMotion) {
+      const pulsePositions = this.neuralPulsePoints.geometry.getAttribute("position") as THREE.BufferAttribute;
+      for (let index = 0; index < this.neuralPulseFiberIndices.length; index += 1) {
+        const t = (this.neuralPulsePhases[index]! + elapsed * this.neuralPulseSpeeds[index]!) % 1;
+        const position = this.sampleNeuralFiber(this.neuralPulseFiberIndices[index]!, t, this.neuralPulsePosition);
+        pulsePositions.setXYZ(index, position.x, position.y, position.z);
+      }
+      pulsePositions.needsUpdate = true;
+      this.neuralPulsePoints.material.size = 0.09 + (Math.sin(elapsed * 2.4) + 1) * 0.018;
+    }
+    this.updateRoutedPulses(this.spinalPulses, elapsed, 0.9);
+    if (this.linkPulses) this.updateRoutedPulses(this.linkPulses, elapsed, 2.8 * this.graphLineOpacity * this.connectionIntensity);
     if (!this.reducedMotion && this.orbitingMotes) {
       const motionScale = this.sphereStyle === "radiant" ? 1 : 0.58;
-      this.orbitingMotes.rotation.y += delta * 0.011 * motionScale;
-      this.orbitingMotes.rotation.x = Math.sin(elapsed * 0.19) * 0.009 * motionScale;
-      this.orbitingMotes.rotation.z = Math.cos(elapsed * 0.14) * 0.006 * motionScale;
+      this.orbitingMotes.rotation.y += delta * 0.011 * motionScale * this.rotationSpeed;
+      this.orbitingMotes.rotation.x = Math.sin(elapsed * 0.19 * this.rotationSpeed) * 0.009 * motionScale;
+      this.orbitingMotes.rotation.z = Math.cos(elapsed * 0.14 * this.rotationSpeed) * 0.006 * motionScale;
     }
     if (!this.dragging) {
       if (this.focusing) {
@@ -2567,7 +2811,8 @@ export class SphericalGraph {
         this.root.quaternion.slerpQuaternions(this.focusStart, this.focusEnd, eased);
         if (progress >= 1) this.focusing = false;
       } else {
-        this.root.rotation.y += this.autoRotate ? delta * 0.035 : this.velocityY;
+        const spin = this.autoRotate && this.camera.position.lengthSq() >= 18;
+        this.root.rotation.y += spin ? delta * 0.035 * this.rotationSpeed : this.velocityY;
         this.root.rotation.x += this.velocityX;
         this.velocityX *= 0.92;
         this.velocityY *= 0.92;
@@ -2580,16 +2825,19 @@ export class SphericalGraph {
       this.camera.position.z = THREE.MathUtils.lerp(this.cameraTweenStart, this.cameraTweenEnd, eased);
       if (progress >= 1) this.cameraTweening = false;
     }
-    if (this.batchedNodeCloud && this.labelMode === "all" && !this.focusedId && !this.search) {
+    if (!this.allLabelContext && this.batchedNodeCloud && this.labelMode === "all" && !this.focusedId && !this.search) {
       this.labelRefreshAccumulator += delta;
       if (this.labelRefreshAccumulator >= 0.42) {
         this.labelRefreshAccumulator = 0;
         this.refreshVisibleBatchedLabels();
       }
     }
+    this.updateNavigation(delta);
+    this.root.scale.setScalar(this.breathingEnabled ? 1 + Math.sin(elapsed * 1.15 * this.breathingSpeed) * 0.012 : 1);
     this.updateNodeVisuals(elapsed, delta);
     this.composer.render();
-    if (this.labelMode !== "none" || this.focusedId) this.labelRenderer.render(this.scene, this.camera);
+    if (!this.allLabelCanvas.hidden) this.renderAllLabels();
+    else if (this.labelMode !== "none" || this.focusedId) this.labelRenderer.render(this.scene, this.camera);
     this.animationFrame = window.requestAnimationFrame(this.animate);
   };
 
@@ -2625,6 +2873,7 @@ export class SphericalGraph {
     this.batchedNodeCloud = null;
     this.focusLineRoot = new THREE.Group();
     this.graphLineMaterial = null;
+    this.linkPulses = null;
   }
 
   destroy() {
@@ -2632,8 +2881,11 @@ export class SphericalGraph {
     this.resizeObserver.disconnect();
     this.clearNetwork();
     this.labelRenderer.domElement.remove();
+    this.allLabelCanvas.remove();
     this.glowTexture.dispose();
     this.nodeMarkerTexture.dispose();
+    this.spinalPulses.points.geometry.dispose();
+    this.spinalPulses.points.material.dispose();
     this.cosmicBackgroundTexture?.dispose();
     this.composer.dispose();
     this.renderer.dispose();

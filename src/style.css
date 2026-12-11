@@ -1,7 +1,7 @@
 :root {
   color-scheme: dark;
   font-family: "Avenir Next", Avenir, "SF Pro Display", system-ui, sans-serif;
-  background: #02020b;
+  background: transparent;
   color: #e9edf4;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -23,9 +23,7 @@ button, label { -webkit-tap-highlight-color: transparent; }
   min-height: 100dvh;
   overflow: hidden;
   isolation: isolate;
-  background:
-    radial-gradient(circle at 52% 48%, rgba(37, 25, 95, 0.16) 0, rgba(7, 8, 28, 0.08) 34%, transparent 66%),
-    #02020b;
+  background: transparent;
 }
 
 .app-shell::after {
@@ -79,7 +77,7 @@ button, label { -webkit-tap-highlight-color: transparent; }
   top: 43px;
   right: 0;
   width: 238px;
-  max-height: calc(100dvh - 86px);
+  max-height: var(--scene-menu-max-height, calc(100dvh - 86px));
   overflow-y: auto;
   scrollbar-width: thin;
   padding: 8px;
@@ -111,6 +109,11 @@ button, label { -webkit-tap-highlight-color: transparent; }
 .scene-settings__copy small { color: #757c8a; font-size: 8px; line-height: 1.3; }
 .scene-settings__row--labels { display: grid; align-items: stretch; gap: 9px; }
 .scene-settings__row--clusters { margin-top: 6px; }
+.scene-settings__row--brightness { display: grid; gap: 8px; margin-top: 6px; }
+.brightness-control { display: grid; grid-template-columns: minmax(0, 1fr) 38px; align-items: center; gap: 8px; }
+.brightness-control input { width: 100%; accent-color: #e6a4d2; }
+.brightness-control output { color: #dfe4ed; font-size: 9px; text-align: right; }
+.scene-settings__actions--motion { margin-top: 6px; padding-top: 5px; border-top: 1px solid rgba(181, 194, 221, 0.07); }
 .label-mode-switch,
 .cluster-depth-switch {
   display: grid;
@@ -180,8 +183,8 @@ button, label { -webkit-tap-highlight-color: transparent; }
   transition: opacity 220ms ease, visibility 220ms ease;
 }
 .app-shell.is-immersive .topbar,
+.app-shell.is-immersive .scene-settings,
 .app-shell.is-immersive .library-sidebar,
-.app-shell.is-immersive .note-panel,
 .app-shell.is-immersive .view-dock,
 .app-shell.is-immersive .node-tooltip {
   visibility: hidden;
@@ -202,6 +205,7 @@ button, label { -webkit-tap-highlight-color: transparent; }
   padding: 0 22px;
   pointer-events: none;
 }
+.brand { display: none; }
 .brand, .top-actions { pointer-events: auto; }
 .brand { display: flex; align-items: center; gap: 12px; }
 
@@ -275,27 +279,29 @@ button, label { -webkit-tap-highlight-color: transparent; }
   transition: color 160ms ease, background 160ms ease, border-color 160ms ease;
 }
 .library-sidebar nav button:hover { color: #dde2eb; background: rgba(17, 20, 29, 0.5); }
-.library-sidebar nav button.is-active { color: #edf0f5; border-color: rgba(181, 195, 224, 0.08); background: rgba(15, 18, 27, 0.72); }
+.library-sidebar nav button.is-active { color: #edf0f5; border-color: transparent; background: transparent; }
 .library-sidebar nav small { color: #6f7582; font-size: 9px; font-variant-numeric: tabular-nums; }
 
 .search-field { position: relative; display: block; }
 .search-field input {
   width: 100%;
   height: 36px;
-  border: 1px solid rgba(182, 195, 222, 0.08);
+  border: 1px solid transparent;
   border-radius: 11px;
   outline: none;
   padding: 0 42px 0 12px;
-  background: rgba(12, 15, 23, 0.76);
+  background: transparent;
   color: #e1e5ec;
   font-size: 10px;
 }
 .search-field input::placeholder { color: #747a87; }
-.search-field input:focus { border-color: rgba(201, 144, 180, 0.38); background: rgba(18, 20, 30, 0.9); }
+.search-field input:focus { border-color: rgba(201, 144, 180, 0.24); background: rgba(18, 20, 30, 0.16); }
 .search-shortcut { position: absolute; top: 50%; right: 10px; transform: translateY(-50%); color: #676d79; font-size: 9px; pointer-events: none; }
 
 .viewport { position: absolute; z-index: 1; inset: 0; }
 #graph-canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+/* Navigation focuses the canvas for flight keys, without framing the 3D scene. */
+#graph-canvas:focus { outline: none; }
 #graph-canvas:active { cursor: grabbing; }
 #graph-canvas.is-hovering-node { cursor: pointer; }
 .graph-label-layer { position: absolute; z-index: 2; inset: 0; pointer-events: none; overflow: hidden; }
@@ -334,18 +340,27 @@ button, label { -webkit-tap-highlight-color: transparent; }
 
 .note-panel {
   position: absolute;
-  z-index: 5;
-  right: 28px;
-  bottom: 42px;
-  width: min(278px, calc(100vw - 32px));
+  z-index: 13;
+  top: clamp(72px, 7vh, 108px);
+  left: 50%;
+  right: auto;
+  bottom: auto;
+  translate: -50% 0;
+  width: min(620px, calc(100vw - 32px));
+  height: min(68vh, 640px);
+  min-width: min(320px, calc(100vw - 32px));
+  min-height: min(260px, calc(100dvh - 130px));
+  max-width: calc(100vw - 32px);
+  max-height: calc(100dvh - 130px);
+  overflow: auto;
+  resize: both;
   padding: 17px;
   border: 1px solid rgba(180, 192, 219, 0.13);
   border-radius: var(--radius);
   background: var(--surface);
   backdrop-filter: blur(24px) saturate(125%);
   box-shadow: inset 0 1px rgba(255, 255, 255, 0.035), 0 26px 70px rgba(0, 0, 0, 0.38);
-  animation: panel-in 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
-  transition: opacity 220ms ease, visibility 220ms ease, border-color 240ms ease, box-shadow 240ms ease;
+  transition: border-color 240ms ease, box-shadow 240ms ease;
 }
 .app-shell.is-focus-mode .note-panel {
   border-color: rgba(224, 143, 201, 0.24);
@@ -448,6 +463,11 @@ button, label { -webkit-tap-highlight-color: transparent; }
 .view-dock button:active { transform: translateY(1px); }
 .view-dock button:focus-visible { outline: 1px solid rgba(240, 139, 215, 0.7); outline-offset: 2px; }
 .view-dock span { border-left: 1px solid var(--line); border-radius: 0; }
+/* ERIC keeps its Pi panel at the bottom; place CosmoGraph controls beside the scene menu. */
+.app-shell .brand { display: none !important; }
+.top-actions { display: none; }
+.scene-settings { right: 22px; }
+.view-dock { top: 20px; right: 64px; bottom: auto; left: auto; transform: none; z-index: 12; }
 .sphere-style-switch { display: flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid rgba(184, 194, 222, 0.07); border-radius: 9px; background: rgba(3, 5, 14, 0.48); }
 .sphere-style-switch button { min-height: 28px; padding-inline: 10px; }
 
@@ -478,7 +498,7 @@ button, label { -webkit-tap-highlight-color: transparent; }
   .topbar { height: 68px; padding: 0 14px; }
   .brand-copy small { display: none; }
   .library-sidebar { display: none; }
-  .note-panel { right: 12px; bottom: 78px; width: min(270px, calc(100vw - 24px)); max-height: calc(100dvh - 152px); overflow-y: auto; }
+  .note-panel { top: 60px; left: 50%; right: auto; bottom: auto; width: min(520px, calc(100vw - 24px)); height: min(62dvh, 560px); min-width: min(280px, calc(100vw - 24px)); max-width: calc(100vw - 24px); max-height: calc(100dvh - 76px); }
   .view-dock { bottom: 12px; }
   .vault-button { min-height: 36px; padding: 0 13px; }
   .graph-label { font-size: 8px; }

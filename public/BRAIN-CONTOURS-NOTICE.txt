@@ -1,0 +1,17 @@
+Brain contour geometry — CC BY-SA 4.0
+https://creativecommons.org/licenses/by-sa/4.0/
+
+These 3D line paths were derived from the Brain Project anatomy atlas by
+Itay Inbarr / Brain Project contributors, Z-Anatomy contributors and
+BodyParts3D, © The Database Center for Life Science (DBCLS).
+
+Source model and license at revision 2929e94f521a8ddceab26bc100a98dc06b0da060:
+https://github.com/itayinbarr/brainproject/tree/2929e94f521a8ddceab26bc100a98dc06b0da060
+https://www.z-anatomy.com/
+https://github.com/Z-Anatomy
+https://lifesciencedb.jp/bp3d/
+
+ERIC selected cortex, cerebellum and parts of the brainstem, extracted cross-section
+contours, and resampled, normalized and quantized them to make the line-only display.
+The derived contour data is available under CC BY-SA 4.0; the application code is separate.
+The visualization is not for clinical use and the displayed lines are not anatomical nerve tracts.
